@@ -1,23 +1,23 @@
 #!/usr/bin/env bash
-# Torogao Coin spike — Gradle-free APK packaging (debug-signed).
+# Torogao Coin playable — Gradle-free APK packaging (debug-signed).
 #
 # Adaptation of the Hands-On/MoonDeep pipeline (build-apk.sh of
 # record) to this estate's current SDK: every version is RESOLVED
-# from what is installed and echoed, never assumed — the spike
-# report records the resolved SDK platform, build-tools, and NDK
-# (ANDROID-SPIKE-BRIEF.md Scope 5 / STOP-2). The NDK is pinned to
-# the 28 line by the brief; if no NDK 28 resolves, this script
-# stops and reports instead of silently taking another.
+# from what is installed and echoed, never assumed. The NDK is
+# pinned to the 28 line; if no NDK 28 resolves, this script stops
+# and reports instead of silently taking another.
 #
-# Pipeline: cargo-ndk builds libtorogao_coin_android.so -> aapt2
-# links the manifest (+ a generated launcher icon) against
-# android.jar -> the .so is added under lib/arm64-v8a/ stored
+# Pipeline: cargo-ndk builds libtorogao_coin_android.so for
+# arm64-v8a (devices) and x86_64 (the estate's emulator AVDs) ->
+# aapt2 links the manifest (+ a generated launcher icon) against
+# android.jar -> both .so files are added under lib/<abi>/ stored
 # (uncompressed, page-aligned via zipalign -p) -> apksigner signs
-# with a DEBUG keystore. Debug signing is for the spike's
-# sideload proof only.
+# with a DEBUG keystore. Debug signing is for this local pilot's
+# sideload proof only — not a release signature.
 #
-# Run from the torogao workspace root, through a login shell
-# (bash -lc) so the tree-pinned toolchain resolves.
+# Run from the magic-coin workspace root with the tree-pinned
+# toolchain on PATH (the rust-toolchain.toml nightly resolves via
+# rustup when cargo runs in the tree).
 set -euo pipefail
 
 SDK="${ANDROID_SDK_ROOT:-/opt/android-sdk}"
@@ -30,9 +30,9 @@ JAR="$(ls -d "$SDK"/platforms/*/ | sort -V | tail -1)android.jar"
 echo "build-tools: $BT"
 echo "platform jar: $JAR"
 
-# NDK 28 resolution (brief Scope 5): the SDK's 28 install wins;
-# the standalone /opt/android-ndk is taken only if its revision
-# is a 28 line. The resolved path is echoed for the report.
+# NDK 28 resolution: the SDK's 28 install wins; the standalone
+# /opt/android-ndk is taken only if its revision is a 28 line.
+# The resolved path is echoed for the report.
 NDK=""
 for cand in "$SDK"/ndk/28.* /opt/android-ndk; do
     if [ -f "$cand/source.properties" ] && grep -q '^Pkg.Revision = 28\.' "$cand/source.properties"; then
@@ -47,14 +47,15 @@ fi
 export ANDROID_NDK_HOME="$NDK"
 echo "ndk: $NDK ($(grep '^Pkg.Revision' "$NDK/source.properties"))"
 
-echo "== cargo-ndk build (arm64-v8a, release) =="
-cargo ndk -t arm64-v8a build --release -p torogao-coin-android
+echo "== cargo-ndk build (arm64-v8a + x86_64, release) =="
+cargo ndk -t arm64-v8a -t x86_64 build --release -p torogao-coin-android
 
-mkdir -p "$OUT/lib/arm64-v8a" "$OUT/res/mipmap-hdpi"
+mkdir -p "$OUT/lib/arm64-v8a" "$OUT/lib/x86_64" "$OUT/res/mipmap-hdpi"
 cp target/aarch64-linux-android/release/libtorogao_coin_android.so "$OUT/lib/arm64-v8a/"
+cp target/x86_64-linux-android/release/libtorogao_coin_android.so "$OUT/lib/x86_64/"
 
 # A C++ runtime ships only if the NDK sysroot offers it AND a
-# future dependency needs it; the spike's graph is pure Rust,
+# future dependency needs it; this shell's graph is pure Rust,
 # so this stays conditional exactly as in the pipeline of
 # record.
 CXXLIB="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so"
@@ -104,7 +105,7 @@ echo "== aapt2 compile + link =="
     -o "$OUT/unsigned.apk"
 
 echo "== add native libs (stored) + align =="
-(cd "$OUT" && zip -q -0 unsigned.apk lib/arm64-v8a/libtorogao_coin_android.so)
+(cd "$OUT" && zip -q -0 unsigned.apk lib/arm64-v8a/libtorogao_coin_android.so lib/x86_64/libtorogao_coin_android.so)
 if [ -f "$OUT/lib/arm64-v8a/libc++_shared.so" ]; then
     (cd "$OUT" && zip -q -0 unsigned.apk lib/arm64-v8a/libc++_shared.so)
 fi
@@ -119,11 +120,11 @@ if [ ! -f "$KEYSTORE" ]; then
 fi
 "$BT/apksigner" sign \
     --ks "$KEYSTORE" --ks-pass pass:android --key-pass pass:android \
-    --out "$OUT/torogao-coin-spike-debug.apk" "$OUT/aligned.apk"
+    --out "$OUT/torogao-coin-debug.apk" "$OUT/aligned.apk"
 
 echo "== verify =="
-"$BT/apksigner" verify --print-certs "$OUT/torogao-coin-spike-debug.apk"
-"$BT/aapt2" dump badging "$OUT/torogao-coin-spike-debug.apk" | head -5
-ls -l "$OUT/torogao-coin-spike-debug.apk"
-sha256sum "$OUT/torogao-coin-spike-debug.apk"
+"$BT/apksigner" verify --print-certs "$OUT/torogao-coin-debug.apk"
+"$BT/aapt2" dump badging "$OUT/torogao-coin-debug.apk" | head -5
+ls -l "$OUT/torogao-coin-debug.apk"
+sha256sum "$OUT/torogao-coin-debug.apk"
 echo "APK-DONE"
