@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "Lane D S6b spike shell: the torogao-coin fixture running inside a winit NativeActivity window on Android (Route 1 proof). Not the Torogao app; no rendering beyond a success-colour fill. See ANDROID-SPIKE-BRIEF.md in the remake programme tree."
+description = "Playable Android host for torogao-coin: the full coin day loop (prepare, swing, level, save) over torogao_coin::shell::CoinShell in a winit NativeActivity window, softbuffer-rendered with the crate own 5x7 font. Retains the spike fixture/bound log lines as startup evidence (S7 cross-platform comparison)."
 
 [lib]
 crate-type = ["cdylib"]
