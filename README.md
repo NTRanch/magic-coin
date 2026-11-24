@@ -14,10 +14,13 @@ This repository is a standalone Cargo workspace with two crates:
 
 - `crates/torogao-coin` — the systems crate (below), carrying the
   `coin-smoke` and `coin-play` binaries.
-- `crates/torogao-coin-android` — the Android spike shell: the coin
-  fixture running inside a winit NativeActivity window (Torogao
-  D-212 Route 1). Not the Torogao app; no rendering beyond a
-  success-colour fill.
+- `crates/torogao-coin-android` — the Android shell: the full
+  playable game in a winit NativeActivity window (Torogao D-212
+  Route 1) with the presentation layer re-authored from the
+  source's measured animation grammar (`STYLE.md` in the crate):
+  the coin on its string, chased at the source's measured rate,
+  with the setup beat, bank feedback, and win flash the source
+  plays. Not the Torogao app.
 
 The shape mirrors the Torogao workspace (Owner ruling D-1568,
 2026-11-16), where this work was built and gated. The Torogao

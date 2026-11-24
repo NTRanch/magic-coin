@@ -294,13 +294,77 @@ fn border_rect(buf: &mut [u32], w: i32, h: i32, rect: Rect, colour: u32) {
 }
 
 fn fill_disc(buf: &mut [u32], w: i32, h: i32, cx: i32, cy: i32, radius: i32, colour: u32) {
-    for y in (cy - radius)..=(cy + radius) {
-        for x in (cx - radius)..=(cx + radius) {
+    fill_ellipse(
+        buf,
+        w,
+        h,
+        Rect {
+            x: cx - radius,
+            y: cy - radius,
+            w: radius * 2,
+            h: radius * 2,
+        },
+        colour,
+    );
+}
+
+/// Fill the ellipse inscribed in `rect` (the coin's
+/// squash-and-stretch shape: the rect's aspect is the
+/// stretch).
+fn fill_ellipse(buf: &mut [u32], w: i32, h: i32, rect: Rect, colour: u32) {
+    let (cx, cy) = (rect.cx(), rect.cy());
+    let (rx, ry) = ((rect.w / 2).max(1), (rect.h / 2).max(1));
+    for y in (cy - ry)..=(cy + ry) {
+        for x in (cx - rx)..=(cx + rx) {
             let (dx, dy) = (x - cx, y - cy);
-            if dx * dx + dy * dy <= radius * radius && x >= 0 && x < w && y >= 0 && y < h {
+            let inside = (dx * dx) * (ry * ry) + (dy * dy) * (rx * rx) <= (rx * rx) * (ry * ry);
+            if inside && x >= 0 && x < w && y >= 0 && y < h {
                 buf[(y * w + x) as usize] = colour;
             }
         }
+    }
+}
+
+/// Blend two 0x00RRGGBB colours: `a` at weight `t`,
+/// `b` at 1 - t (t clamped). The rasterizer has no
+/// alpha; fades are colour mixes, computed per pixel.
+fn mix(a: u32, b: u32, t: f64) -> u32 {
+    let t = t.clamp(0.0, 1.0);
+    let ch = |shift: u32| {
+        let (ca, cb) = ((a >> shift) & 0xff, (b >> shift) & 0xff);
+        (f64::from(ca) * t + f64::from(cb) * (1.0 - t)) as u32
+    };
+    (ch(16) << 16) | (ch(8) << 8) | ch(0)
+}
+
+/// A 2 px line from `from` to `to` by fixed-step
+/// interpolation — the coin's string.
+fn draw_line(buf: &mut [u32], w: i32, h: i32, from: (i32, i32), to: (i32, i32), colour: u32) {
+    let (x0, y0) = from;
+    let (x1, y1) = to;
+    let steps = (x1 - x0).abs().max((y1 - y0).abs()).max(1);
+    for i in 0..=steps {
+        let t = f64::from(i) / f64::from(steps);
+        let x = x0 + ((f64::from(x1 - x0)) * t) as i32;
+        let y = y0 + ((f64::from(y1 - y0)) * t) as i32;
+        fill_rect(buf, w, h, Rect { x, y, w: 2, h: 2 }, colour);
+    }
+}
+
+/// The gauge fill's colour at a fill ratio, from the
+/// source's measured palette steps (`STYLE.md` item
+/// 5): grey, then lavender, then violet as the gauge
+/// rises. Between attempts the bar keeps its amber.
+fn gauge_fill_colour(ratio: f64, attempt: bool) -> u32 {
+    if !attempt {
+        return COL_AMBER;
+    }
+    if ratio < 1.0 / 3.0 {
+        0x00c8_c8c8
+    } else if ratio < 2.0 / 3.0 {
+        0x00d5_c4ff
+    } else {
+        0x0095_7fc8
     }
 }
 
@@ -519,8 +583,11 @@ pub fn render(host: &GameHost, buf: &mut [u32], width: u32, height: u32) {
         ),
     );
 
-    // Gauge + timer bars.
+    // Gauge + timer bars. The gauge fill steps through
+    // the source's measured palette as the ratio rises;
+    // the timer bar warns red in its last quarter.
     let (gauge, target) = (host.attempt_gauge().unwrap_or(0.0), host.gauge_target());
+    let gauge_ratio = if target > 0.0 { gauge / target } else { 0.0 };
     let gauge_label = format!("GAUGE {gauge:.2} / {target:.2}");
     draw_bar(
         buf,
@@ -529,12 +596,15 @@ pub fn render(host: &GameHost, buf: &mut [u32], width: u32, height: u32) {
         lay.gauge,
         BarSpec {
             label: &gauge_label,
-            frac: if target > 0.0 { gauge / target } else { 0.0 },
-            fill: COL_AMBER,
+            frac: gauge_ratio,
+            fill: gauge_fill_colour(gauge_ratio, host.attempt_active()),
             scale: s,
         },
     );
     let time_left = host.attempt_time_left_seconds();
+    let time_frac = time_left
+        .map(|seconds| seconds / host.attempt_window_seconds())
+        .unwrap_or(0.0);
     let time_label = match time_left {
         Some(seconds) => format!("TIME {seconds:.1}"),
         None => "TIME --".to_string(),
@@ -546,10 +616,12 @@ pub fn render(host: &GameHost, buf: &mut [u32], width: u32, height: u32) {
         lay.time,
         BarSpec {
             label: &time_label,
-            frac: time_left
-                .map(|seconds| seconds / host.attempt_window_seconds())
-                .unwrap_or(0.0),
-            fill: COL_CYAN,
+            frac: time_frac,
+            fill: if host.attempt_active() && time_frac < 0.25 {
+                COL_RED
+            } else {
+                COL_CYAN
+            },
             scale: s,
         },
     );
@@ -577,9 +649,46 @@ pub fn render(host: &GameHost, buf: &mut [u32], width: u32, height: u32) {
         host.last_message(),
     );
 
-    // Swing track.
+    // Swing track: the pendulum stage. The coin hangs
+    // on a string from an anchor at the track's top
+    // centre (the source pins the cord between two
+    // fingers; here two dots and their midpoint), and
+    // swings on the string's arc — it is presented,
+    // never glued to the pointer (`STYLE.md` items
+    // 1-3). The pointer itself shows as a small hollow
+    // marker on the centre line: the driven target the
+    // coin is chasing.
     fill_rect(buf, w, h, lay.track, COL_PANEL_DIM);
     border_rect(buf, w, h, lay.track, COL_AMBER);
+    let pres = host.presentation();
+    let anchor_x = lay.track.cx();
+    let anchor_y = lay.track.y + lay.track.h / 8;
+    // The source's screen distortion, as this raster
+    // surface can carry it: during an attempt the
+    // track's guide lines wave with an amplitude that
+    // grows with the level (strength 0.25 x (level+1),
+    // `STYLE.md` item 4).
+    if host.attempt_active() {
+        let amp = ((host.level() + 1) as f64 * 0.25 * 6.0).min(10.0) as i32;
+        for row in 0..2 {
+            let base_y = lay.track.y + lay.track.h * (1 + row * 2) / 4;
+            for px in (lay.track.x + 2)..(lay.track.x + lay.track.w - 2) {
+                let wave = ((f64::from(px - lay.track.x) / 28.0).sin() * f64::from(amp)) as i32;
+                fill_rect(
+                    buf,
+                    w,
+                    h,
+                    Rect {
+                        x: px,
+                        y: base_y + wave,
+                        w: 1,
+                        h: 1,
+                    },
+                    COL_PANEL,
+                );
+            }
+        }
+    }
     fill_rect(
         buf,
         w,
@@ -620,24 +729,170 @@ pub fn render(host: &GameHost, buf: &mut [u32], width: u32, height: u32) {
             COL_TEXT,
         );
     }
-    if host.pointer_down() {
+    // Coin geometry: animation space (the pointer
+    // widened by the measured scale) maps onto the
+    // track with the same widening, so the coin can
+    // overswing the pointer's own span by that 20%.
+    let anim_half = TRACK_WORLD_HALF * host.pointer_animation_scale();
+    let coin_px = |world: f64| -> i32 {
+        let half = f64::from(lay.track.w) / 2.0;
+        lay.track.cx() + ((world / anim_half) * half) as i32
+    };
+    let string_len = f64::from(lay.track.h) * 0.66;
+    let coin_at = |world: f64| -> (i32, i32) {
+        let px = coin_px(world);
+        let dx = f64::from(px - anchor_x);
+        let drop = (string_len * string_len - dx * dx)
+            .max(string_len * string_len * 0.12)
+            .sqrt();
+        (px, anchor_y + drop as i32)
+    };
+    let (coin_x_px, mut coin_y_px) = coin_at(pres.coin_x());
+    // Win jump: an ease-out pop up off the arc; lose
+    // droop: a sag below it. Both are the beats'
+    // shapes from `anim` — positions only, no state.
+    if let Some(f) = pres.jump_frac() {
+        let pop = (std::f64::consts::PI * (f * 1.15).min(1.0)).sin();
+        coin_y_px -= (pop * f64::from(lay.track.h) * 0.30) as i32;
+    }
+    if let Some(f) = pres.droop_frac() {
+        let sag = (std::f64::consts::PI * f.min(1.0)).sin();
+        coin_y_px += (sag * 8.0) as i32;
+    }
+    // Trail ghosts, oldest first so the freshest draws
+    // last.
+    for (ghost_x, age) in pres.trail().collect::<Vec<_>>().into_iter().rev() {
+        let (gx, gy) = coin_at(ghost_x);
+        let fade = 1.0 - age / crate::anim::TRAIL_LIFE_SECONDS;
+        let r = ((f64::from(lay.track.h) / 11.0) * (0.4 + 0.6 * fade)) as i32;
         fill_disc(
             buf,
             w,
             h,
-            track_pixel_x(&lay.track, host.pointer_world_x()),
-            lay.track.cy(),
-            (lay.track.h / 10).max(4),
-            COL_AMBER,
+            gx,
+            gy,
+            r.max(2),
+            mix(COL_PANEL_DIM, COL_AMBER, fade * 0.35),
         );
     }
-    let track_text = if host.attempt_active() {
+    // The fingers and the string.
+    let finger_r = (lay.track.h / 22).max(3);
+    fill_disc(
+        buf,
+        w,
+        h,
+        anchor_x - finger_r * 2,
+        anchor_y,
+        finger_r,
+        COL_DIM,
+    );
+    fill_disc(
+        buf,
+        w,
+        h,
+        anchor_x + finger_r * 2,
+        anchor_y,
+        finger_r,
+        COL_DIM,
+    );
+    draw_line(
+        buf,
+        w,
+        h,
+        (anchor_x, anchor_y),
+        (coin_x_px, coin_y_px),
+        COL_TEXT,
+    );
+    // The coin: rim, face, the spin marker riding the
+    // face, and the glint. Squash-and-stretch from the
+    // presentation (volume conserving).
+    let (sq_x, sq_y) = pres.squash();
+    let base_r = f64::from(lay.track.h) / 11.0;
+    let rx = (base_r * sq_x) as i32;
+    let ry = (base_r * sq_y) as i32;
+    let coin_rect = |r_x: i32, r_y: i32| Rect {
+        x: coin_x_px - r_x,
+        y: coin_y_px - r_y,
+        w: r_x * 2,
+        h: r_y * 2,
+    };
+    fill_ellipse(buf, w, h, coin_rect(rx + 3, ry + 3), COL_BORDER);
+    fill_ellipse(buf, w, h, coin_rect(rx, ry), COL_AMBER);
+    fill_ellipse(
+        buf,
+        w,
+        h,
+        coin_rect((rx * 2 / 3).max(2), (ry * 2 / 3).max(2)),
+        mix(COL_AMBER, 0x00ff_ffee, 0.8 - pres.glint() * 0.5),
+    );
+    let spin = pres.spin();
+    let (sx_off, sy_off) = (
+        (spin.cos() * f64::from(rx) * 0.5) as i32,
+        (spin.sin() * f64::from(ry) * 0.5) as i32,
+    );
+    fill_disc(
+        buf,
+        w,
+        h,
+        coin_x_px + sx_off,
+        coin_y_px + sy_off,
+        (rx / 4).max(2),
+        COL_PANEL_DIM,
+    );
+    // The driven target: a small ring on the centre
+    // line where the pointer is — what the coin chases.
+    if host.pointer_down() {
+        let tx = track_pixel_x(&lay.track, host.pointer_world_x());
+        let ty = lay.track.cy();
+        let tr = (lay.track.h / 16).max(3);
+        fill_disc(buf, w, h, tx, ty, tr, COL_CYAN);
+        fill_disc(buf, w, h, tx, ty, (tr - 2).max(1), COL_PANEL_DIM);
+    }
+    // Bank pops: the stroke's points float up off the
+    // coin and fade.
+    for pop in pres.banks() {
+        let fade = 1.0 - pop.age / crate::anim::BANK_POP_LIFE_SECONDS;
+        let (bx, by) = coin_at(pop.world_x);
+        let rise = (pop.age * f64::from(lay.track.h) * 0.35) as i32;
+        draw_text_centred(
+            buf,
+            w,
+            h,
+            Rect {
+                x: bx - lay.track.w / 4,
+                y: by - rise - (GLYPH_ROWS as i32) * s,
+                w: lay.track.w / 2,
+                h: (GLYPH_ROWS as i32) * s,
+            },
+            TextStyle {
+                scale: s,
+                colour: mix(COL_GREEN, COL_PANEL_DIM, fade),
+            },
+            &format!("+{:.0}", pop.points),
+        );
+    }
+    // Track text: the setup beat names itself; a live
+    // attempt says SWING; the verdict banner overrides.
+    let mut track_text = if host.in_setup() {
+        "READY"
+    } else if host.attempt_active() {
         "SWING"
-    } else if host.last_verdict().is_some_and(|v| v.win) && host.last_message().starts_with("WIN") {
-        "WIN"
     } else {
         "DRAG HERE TO SWING"
     };
+    let mut track_colour = COL_DIM;
+    if let Some((banner, _)) = pres.banner() {
+        match banner {
+            crate::anim::Banner::Win => {
+                track_text = "LEVEL UP";
+                track_colour = COL_GREEN;
+            }
+            crate::anim::Banner::Lose => {
+                track_text = "TIME UP";
+                track_colour = COL_RED;
+            }
+        }
+    }
     draw_text_centred(
         buf,
         w,
@@ -649,11 +904,20 @@ pub fn render(host: &GameHost, buf: &mut [u32], width: u32, height: u32) {
             h: lay.track.h / 4,
         },
         TextStyle {
-            scale: s,
-            colour: COL_DIM,
+            scale: s + 1,
+            colour: track_colour,
         },
         track_text,
     );
+    // The win flash, over everything: the source's
+    // 0.2 s white fade (`STYLE.md` item 7).
+    let flash = pres.flash_frac();
+    if flash > 0.0 {
+        let t = flash * 0.85;
+        for px in buf.iter_mut() {
+            *px = mix(0x00ff_ffff, *px, t);
+        }
+    }
 
     // Preparation grid.
     let attempt = host.attempt_active();

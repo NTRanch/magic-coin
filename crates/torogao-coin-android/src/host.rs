@@ -30,6 +30,7 @@
 //! unresolved attempt stays open for the next `swing`
 //! line), not a host invention.
 
+use crate::anim::Presentation;
 use torogao_coin::dynamics::{CoinError, Dynamics, StatTriple};
 use torogao_coin::measured_dynamics;
 use torogao_coin::play::PLAY_DAY_START_MINUTE;
@@ -66,6 +67,10 @@ pub struct GameHost {
     last_verdict: Option<AttemptVerdict>,
     attempts: u32,
     wins: u32,
+    presentation: Presentation,
+    setup_elapsed_seconds: f64,
+    setup_complete: bool,
+    last_attempt_gauge: f64,
 }
 
 impl GameHost {
@@ -89,6 +94,10 @@ impl GameHost {
             last_verdict: None,
             attempts: 0,
             wins: 0,
+            presentation: Presentation::new(),
+            setup_elapsed_seconds: 0.0,
+            setup_complete: false,
+            last_attempt_gauge: 0.0,
         })
     }
 
@@ -109,6 +118,10 @@ impl GameHost {
         self.last_verdict = None;
         self.attempts = 0;
         self.wins = 0;
+        self.presentation.reset();
+        self.setup_elapsed_seconds = 0.0;
+        self.setup_complete = false;
+        self.last_attempt_gauge = 0.0;
     }
 
     // -- HUD reads (the protocol's `status`, always on) --
@@ -135,6 +148,13 @@ impl GameHost {
     pub fn gauge_multiplier(&self) -> f64 {
         let prep = self.shell.prep();
         (prep.hp + 1.0) * (prep.mp + 1.0) * (prep.sp + 1.0) * self.dynamics.gauge_coefficient()
+    }
+
+    /// The measured pointer-to-animation scale the
+    /// presentation widens the pointer by (the source's
+    /// 1.2; the renderer's animation-space mapping).
+    pub fn pointer_animation_scale(&self) -> f64 {
+        self.dynamics.pointer_animation_scale()
     }
 
     /// The open attempt's gauge target (the level's
@@ -205,6 +225,37 @@ impl GameHost {
     /// refusal) — the protocol's one-line reply, kept.
     pub fn last_message(&self) -> &str {
         &self.last_message
+    }
+
+    /// The coin's presentation state (the renderer
+    /// reads it; only `tick` advances it).
+    pub fn presentation(&self) -> &Presentation {
+        &self.presentation
+    }
+
+    /// Whether the open attempt is still in its setup
+    /// beat — the source's measured 2 s wait before the
+    /// timer runs (`STYLE.md` item 4). During setup the
+    /// coin is live under the finger but no samples feed
+    /// and the timer does not move.
+    pub fn in_setup(&self) -> bool {
+        self.shell.attempt_active() && !self.setup_complete
+    }
+
+    /// Setup progress 0..=1 for the setup readout.
+    pub fn setup_fraction(&self) -> f64 {
+        let wait = self.dynamics.setup_wait_seconds();
+        if wait <= 0.0 {
+            return 1.0;
+        }
+        (self.setup_elapsed_seconds / wait).clamp(0.0, 1.0)
+    }
+
+    /// Whether the presentation still has a beat or
+    /// motion alive — the window's cue to keep the frame
+    /// clock running between attempts.
+    pub fn presentation_busy(&self) -> bool {
+        self.presentation.busy()
     }
 
     /// Attempts resolved this day.
@@ -308,6 +359,9 @@ impl GameHost {
                     self.step_accumulator_seconds = 0.0;
                     self.attempt_origin_world_x = None;
                     self.stroke_armed = true;
+                    self.setup_elapsed_seconds = 0.0;
+                    self.setup_complete = false;
+                    self.last_attempt_gauge = 0.0;
                 }
                 Err(e) => {
                     self.last_message = format!("ERROR {e}");
@@ -344,15 +398,45 @@ impl GameHost {
         self.pointer_world_x
     }
 
-    /// Advance the attempt by `real_dt_seconds` of wall
-    /// time, feeding whole fixture steps of the current
-    /// pointer position while the finger is down. Returns
-    /// the verdict when a fed step resolves the attempt.
+    /// Advance the game by `real_dt_seconds` of wall
+    /// time. The presentation advances on every tick —
+    /// the coin must lag, settle, and play its beats
+    /// whether or not samples are feeding — then, while
+    /// the finger is down, whole fixture steps of the
+    /// current pointer position feed the open attempt.
+    /// Returns the verdict when a fed step resolves the
+    /// attempt.
     pub fn tick(&mut self, real_dt_seconds: f64) -> Option<AttemptVerdict> {
+        if !real_dt_seconds.is_finite() || real_dt_seconds <= 0.0 {
+            return None;
+        }
+        // Presentation first: the driven target is the
+        // pointer while a swing is being driven, else the
+        // coin settles. The shell never sees this state.
+        let target = if self.pointer_down || self.shell.attempt_active() {
+            Some(self.pointer_world_x)
+        } else {
+            None
+        };
+        self.presentation.update(
+            real_dt_seconds,
+            target,
+            self.dynamics.pointer_animation_scale(),
+        );
         if !self.pointer_down || !self.stroke_armed || !self.shell.attempt_active() {
             return None;
         }
-        if !real_dt_seconds.is_finite() || real_dt_seconds <= 0.0 {
+        // The setup beat: the source waits its measured
+        // setup span before the timer runs. The coin is
+        // live (above) but nothing feeds and the timer —
+        // derived from fed steps — does not move.
+        if !self.setup_complete {
+            self.setup_elapsed_seconds += real_dt_seconds;
+            if self.setup_elapsed_seconds < self.dynamics.setup_wait_seconds() {
+                return None;
+            }
+            self.setup_complete = true;
+            self.step_accumulator_seconds = 0.0;
             return None;
         }
         self.step_accumulator_seconds += real_dt_seconds;
@@ -376,7 +460,19 @@ impl GameHost {
                     self.resolve(verdict);
                     return Some(verdict);
                 }
-                Ok(None) => {}
+                Ok(None) => {
+                    // A banked stroke raises the gauge by
+                    // exactly its points x the multiplier:
+                    // float the pop at the coin.
+                    let gauge = self.shell.attempt_gauge().unwrap_or(0.0);
+                    if gauge > self.last_attempt_gauge {
+                        let points =
+                            (gauge - self.last_attempt_gauge) / self.gauge_multiplier().max(1.0);
+                        self.presentation
+                            .on_bank(points, self.presentation.coin_x());
+                    }
+                    self.last_attempt_gauge = gauge;
+                }
                 Err(e) => {
                     self.last_message = format!("ERROR {e}");
                     self.stroke_armed = false;
@@ -395,6 +491,11 @@ impl GameHost {
         self.saved = false;
         self.stroke_armed = false;
         self.attempt_origin_world_x = None;
+        if verdict.win {
+            self.presentation.on_win();
+        } else {
+            self.presentation.on_lose();
+        }
         self.last_verdict = Some(verdict);
         let outcome = verdict.outcome;
         self.last_message = if verdict.win {
@@ -419,6 +520,9 @@ impl GameHost {
         let reply = if self.shell.cancel_attempt() {
             self.stroke_armed = false;
             self.attempt_origin_world_x = None;
+            self.setup_elapsed_seconds = 0.0;
+            self.setup_complete = false;
+            self.last_attempt_gauge = 0.0;
             "SWING CANCELLED".to_string()
         } else {
             "NO SWING TO CANCEL".to_string()
@@ -505,8 +609,35 @@ mod tests {
         // nothing: the attempt is still open, unresolved.
         assert!(host.tick(5.0).is_none());
         assert!(host.attempt_active(), "attempt waits for the finger");
-        // Resume and finish the day-one swing.
-        assert!(swing_fixture(&mut host));
+        // Resume and finish the day-one swing with wide
+        // strokes across the anchor. (The fixture stream
+        // cannot be reused here: its opening ticks are
+        // spent in the setup beat, and the stream's phase
+        // at the first fed sample would anchor the swing
+        // at the wave's peak, where no crossing can bank
+        // — the accumulator's own rule, not a host one.)
+        host.touch_down(0.0);
+        let mut resolved = false;
+        for i in 0..1200 {
+            // A triangle wave, the fixture stream's own
+            // shape: it sweeps fully across wherever the
+            // anchor landed, so strokes bank on crossings
+            // (a two-point alternation would anchor at one
+            // extreme and never cross past it).
+            let phase = i % 40;
+            let x = if phase < 20 {
+                -12.0 + f64::from(phase) * 1.2
+            } else {
+                12.0 - f64::from(phase - 20) * 1.2
+            };
+            host.touch_move(x);
+            if host.tick(FIXTURE_DT_SECONDS).is_some() {
+                resolved = true;
+                break;
+            }
+        }
+        host.touch_up();
+        assert!(resolved, "the resumed swing resolves");
         assert_eq!(host.level(), 1);
     }
 
@@ -555,6 +686,51 @@ mod tests {
         let reply = host.apply_message();
         assert!(reply.starts_with("MESSAGE 100/0/0 APPLIED"), "{reply}");
         assert!(host.gauge_multiplier() > before);
+    }
+
+    #[test]
+    fn setup_beat_runs_before_the_timer() {
+        // The source's measured setup wait: after the
+        // attempt opens, the setup span must elapse
+        // before any sample feeds — the timer (derived
+        // from fed steps) stands still through it, and
+        // the attempt cannot resolve inside it.
+        let mut host = GameHost::new().expect("host builds");
+        host.touch_down(10.0);
+        assert!(host.in_setup());
+        let wait = host.dynamics.setup_wait_seconds();
+        let mut elapsed = 0.0;
+        while elapsed < wait - FIXTURE_DT_SECONDS {
+            assert!(host.tick(FIXTURE_DT_SECONDS).is_none());
+            assert!(host.in_setup(), "still setting up at {elapsed}");
+            elapsed += FIXTURE_DT_SECONDS;
+        }
+        assert_eq!(
+            host.attempt_time_left_seconds(),
+            Some(host.attempt_window_seconds()),
+            "the timer has not moved during setup"
+        );
+        // One more tick completes the beat (that tick
+        // itself feeds nothing — it only opens the gate).
+        assert!(host.tick(FIXTURE_DT_SECONDS).is_none());
+        assert!(!host.in_setup());
+    }
+
+    #[test]
+    fn coin_lags_the_pointer_instead_of_gluing_to_it() {
+        // The presentation's core claim: after one frame
+        // at a slammed pointer, the coin has moved only
+        // the chase's fraction of the way — it is a
+        // pendulum on a string, not a cursor.
+        let mut host = GameHost::new().expect("host builds");
+        host.touch_down(12.0);
+        host.tick(FIXTURE_DT_SECONDS);
+        let coin = host.presentation().coin_x();
+        assert!(coin > 0.0, "coin moves toward the pointer");
+        assert!(
+            coin < 12.0 * host.dynamics.pointer_animation_scale() * 0.5,
+            "coin must lag far behind the driven target, at {coin}"
+        );
     }
 
     #[test]

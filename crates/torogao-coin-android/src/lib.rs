@@ -42,6 +42,7 @@
 
 #![deny(unsafe_code)]
 
+pub mod anim;
 pub mod font;
 pub mod host;
 pub mod render;
@@ -276,8 +277,14 @@ impl winit::application::ApplicationHandler for GameApp {
     fn about_to_wait(&mut self, event_loop: &winit::event_loop::ActiveEventLoop) {
         // While an attempt is open the game runs on a
         // frame clock (the shell's per-step contract);
-        // between attempts it sleeps in the event loop.
-        let attempt_open = self.host.as_ref().is_some_and(|h| h.attempt_active());
+        // it also runs while a presentation beat is
+        // alive (the win flash, the banner, a settling
+        // coin) so those play out between attempts.
+        // Otherwise it sleeps in the event loop.
+        let attempt_open = self
+            .host
+            .as_ref()
+            .is_some_and(|h| h.attempt_active() || h.presentation_busy());
         if attempt_open {
             event_loop.set_control_flow(winit::event_loop::ControlFlow::WaitUntil(
                 std::time::Instant::now() + std::time::Duration::from_millis(16),
