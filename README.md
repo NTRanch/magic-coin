@@ -62,3 +62,7 @@ reimplementation of measured behaviour.
 </details>
 
 </div>
+
+## Version
+
+0.5.0 — procedure alignment: this crate adopts the amended `local-remake-a-game` procedure (the Phase 2 amendments of 2026-12-02). Version stamp only; no dynamics or behaviour changes.
